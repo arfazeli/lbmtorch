@@ -16,6 +16,7 @@ from lbmtorch import (
     ZouHeVelocityInlet,
 )
 from lbmtorch.geometry import channel_walls
+from lbmtorch.macroscopic import density, equilibrium, momentum
 from lbmtorch.units import tau_from_viscosity
 
 
@@ -42,6 +43,84 @@ def taylor_green(
     )
     rho = 1 - (u_amp * decay) ** 2 / (4 * D2Q9.cs2) * (torch.cos(2 * k * X) + torch.cos(2 * k * Y))
     return u, rho
+
+
+def decaying_turbulence(
+    n: int,
+    seed: int,
+    k_peak: float = 6.0,
+    k_max: int = 16,
+    u_rms: float = 0.06,
+    dtype: torch.dtype = torch.float64,
+) -> torch.Tensor:
+    r"""Random divergence-free initial velocity for 2D decaying turbulence, ``(2, n, n)``.
+
+    Stream function with Gaussian spectrum and random phases,
+
+    .. math::
+
+        \hat\psi(\mathbf{k}) = e^{-(|\mathbf{k}|/k_p)^2}\, e^{2\pi i \theta_\mathbf{k}},
+        \quad 0 < |\mathbf{k}| < k_{max}, \qquad
+        \mathbf{u} = (\partial_y \psi,\ -\partial_x \psi),
+
+    rescaled to the given root-mean-square speed. Wavenumbers count periods per box. The
+    phases are drawn on a fixed :math:`2k_{max} \times 2k_{max}` grid, so the same ``seed``
+    gives the same flow at every resolution ``n >= 2 k_max``; that is what lets a fine
+    reference and its coarse counterpart start from one field.
+    """
+    if n < 2 * k_max:
+        raise ValueError(f"n = {n} cannot represent k_max = {k_max}")
+    g = torch.Generator().manual_seed(seed)
+    m = 2 * k_max
+    phase = torch.exp(2j * math.pi * torch.rand(m, m, generator=g, dtype=torch.float64))
+    idx = torch.cat([torch.arange(k_max), torch.arange(n - k_max, n)])
+    psi_h = torch.zeros(n, n, dtype=torch.complex128)
+    psi_h[idx[:, None], idx[None, :]] = phase
+    k = torch.fft.fftfreq(n, 1 / n, dtype=torch.float64)
+    kx, ky = torch.meshgrid(k, k, indexing="ij")
+    kk = torch.sqrt(kx**2 + ky**2)
+    psi_h = psi_h * torch.exp(-((kk / k_peak) ** 2)) * (kk > 0) * (kk < k_max)
+    psi_h = torch.fft.fft2(torch.fft.ifft2(psi_h).real)  # real field, Hermitian spectrum
+    u = torch.stack([torch.fft.ifft2(1j * ky * psi_h).real, torch.fft.ifft2(-1j * kx * psi_h).real])
+    return (u * u_rms / u.pow(2).sum(0).mean().sqrt()).to(dtype)
+
+
+def coarse_grain(f: torch.Tensor, factor: int) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""Box-filter D2Q9 populations onto a grid ``factor`` times coarser.
+
+    Density and momentum are averaged over ``factor`` x ``factor`` blocks and the velocity
+    is the Favre (density-weighted) average :math:`\bar{\mathbf{u}} = \overline{\rho
+    \mathbf{u}}/\bar\rho`. Returns ``(rho, u)`` on the coarse grid. This is the filtered
+    reference that a coarse simulation with a closure should reproduce.
+    """
+    pool = torch.nn.functional.avg_pool2d
+    rho = pool(density(f)[None, None], factor)[0, 0]
+    j = pool(momentum(f, D2Q9)[None], factor)[0]
+    return rho, j / rho
+
+
+def chapman_enskog_state(rho: torch.Tensor, u: torch.Tensor, tau: float) -> torch.Tensor:
+    r"""D2Q9 populations with the first-order non-equilibrium part, periodic grid.
+
+    .. math::
+
+        f_q = f_q^{eq}(\rho, \mathbf{u})
+        - \frac{\tau w_q \rho}{c_s^2}\,
+        (c_{q\alpha} c_{q\beta} - c_s^2 \delta_{\alpha\beta})\, S_{\alpha\beta},
+        \qquad S_{\alpha\beta} = \tfrac12(\partial_\alpha u_\beta + \partial_\beta u_\alpha),
+
+    with periodic central differences for the gradient. Starting from :math:`f^{eq}` alone
+    leaves the viscous stress at zero; near :math:`\tau = 1/2` that error relaxes as
+    :math:`(1 - 1/\tau)^n` and barely decays, which costs a coarse turbulent run several
+    percent of its kinetic energy in the first steps. Density and momentum are unchanged.
+    """
+    lattice = D2Q9.to(u.device, u.dtype)
+    grad = torch.stack([(u.roll(-1, 1 + a) - u.roll(1, 1 + a)) / 2 for a in range(2)])
+    strain = 0.5 * (grad + grad.transpose(0, 1))
+    eye = torch.eye(2, dtype=u.dtype, device=u.device)
+    q = torch.einsum("qa,qb->qab", lattice.c, lattice.c) - lattice.cs2 * eye
+    neq = torch.einsum("qab,ab...->q...", q, strain) * (lattice.w.view(-1, 1, 1) * rho)
+    return equilibrium(rho, u, lattice) - tau / lattice.cs2 * neq
 
 
 def schaefer_turek_cylinder(
