@@ -1,14 +1,20 @@
 """Throughput in million lattice updates per second across devices and torch.compile.
 
 Lid-driven-cavity-style setup (BGK + one bounce-back object) so all devices run the same
-kernels. Prints a table; the numbers feed the performance section of the docs.
+kernels. On CUDA with triton installed, a last column times the fused kernel of
+``lbmtorch.fused`` on the same box with the lid at rest (the kernel has stationary walls
+only, which costs the same). Prints a table; the numbers feed the performance section of
+the docs.
 """
 
+import importlib.util
 import time
 
 import torch
 
 from lbmtorch import BGK, D2Q9, BounceBack, Simulation
+
+HAVE_TRITON = importlib.util.find_spec("triton") is not None
 
 
 def build(n, device, dtype):
@@ -33,6 +39,18 @@ def mlups(sim, step_fn, steps=200, warmup=20):
     return steps * f[0].numel() / (time.perf_counter() - t0) / 1e6
 
 
+def fused_mlups(sim, steps=200):
+    from lbmtorch.fused import bgk_step
+
+    solid = sim.boundaries[0].solid
+    bgk_step(sim.f, 0.8, 20, solid)  # warm-up and JIT compile
+    sync(sim.device)
+    t0 = time.perf_counter()
+    bgk_step(sim.f, 0.8, steps, solid)
+    sync(sim.device)
+    return steps * sim.f[0].numel() / (time.perf_counter() - t0) / 1e6
+
+
 def sync(device):
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -45,7 +63,10 @@ devices = (
     + (["cuda"] if torch.cuda.is_available() else [])
     + (["mps"] if torch.backends.mps.is_available() else [])
 )
-print(f"{'grid':>8} {'device':>6} {'dtype':>8} {'eager MLUPS':>12} {'compiled MLUPS':>15}")
+print(
+    f"{'grid':>8} {'device':>6} {'dtype':>8} {'eager MLUPS':>12} {'compiled MLUPS':>15}"
+    f" {'fused MLUPS':>12}"
+)
 with torch.no_grad():
     for n in (64, 128, 256, 512):
         for device in devices:
@@ -60,4 +81,10 @@ with torch.no_grad():
                 except Exception as exc:  # report and move on
                     comp = float("nan")
                     print(f"  (compile failed on {device}: {type(exc).__name__})")
-                print(f"{n:>5}x{n:<3} {device:>6} {str(dtype)[6:]:>8} {eager:>12.1f} {comp:>15.1f}")
+                fused = float("nan")
+                if device == "cuda" and HAVE_TRITON:
+                    fused = fused_mlups(sim)
+                print(
+                    f"{n:>5}x{n:<3} {device:>6} {str(dtype)[6:]:>8} {eager:>12.1f}"
+                    f" {comp:>15.1f} {fused:>12.1f}"
+                )
