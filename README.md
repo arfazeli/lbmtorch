@@ -76,10 +76,8 @@ Pass `device="cuda"` or `device="mps"` to `Simulation` to run on a GPU.
 | `examples/inverse_viscosity.py` | Recover viscosity from sparse velocity samples |
 | `examples/inverse_design.py` | Reshape an obstacle for minimum drag |
 | `examples/learned_collision.py` | Train a neural collision correction through the solver |
+| `examples/learned_closure.py` | Learned sub-grid closure on coarse turbulence vs Smagorinsky |
 | `examples/benchmark_mlups.py` | Throughput on CPU, CUDA, MPS and `torch.compile` |
-
-Equations and references are in [`docs/theory.md`](docs/theory.md); a longer walkthrough of the
-design is in [`docs/learning_guide.md`](docs/learning_guide.md).
 
 ## Extending
 
