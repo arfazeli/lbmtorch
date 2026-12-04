@@ -57,3 +57,15 @@ def sparse_indices(shape: tuple[int, ...], fraction: float, seed: int = 0) -> to
 def observe(field: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     """Gather the values of a ``(D, *spatial)`` field at flat spatial indices ``idx``."""
     return field.flatten(1)[:, idx]
+
+
+def sine_basis(n: int, k: int, dtype: torch.dtype = torch.float64) -> torch.Tensor:
+    r"""Sine modes :math:`\sin(m \pi y)`, :math:`m = 1..k`, at ``n`` cell centres, shape ``(k, n)``.
+
+    A smooth wall-bounded profile written as ``coeffs @ sine_basis(n, k)`` vanishes at both
+    walls and has ``k`` unknowns instead of ``n``. Viscosity damps short wavelengths before
+    they reach downstream sensors, so per-node unknowns leave a near null space that a few
+    low modes avoid.
+    """
+    y = (torch.arange(n, dtype=dtype) + 0.5) / n
+    return torch.sin(torch.pi * torch.arange(1, k + 1, dtype=dtype)[:, None] * y)

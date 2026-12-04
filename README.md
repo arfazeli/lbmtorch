@@ -74,6 +74,7 @@ Pass `device="cuda"` or `device="mps"` to `Simulation` to run on a GPU.
 | `examples/cavity.py` | Lid-driven cavity against Ghia et al. |
 | `examples/cylinder.py`, `cylinder_animation.py` | Vortex shedding, Strouhal number, drag and lift |
 | `examples/inverse_viscosity.py` | Recover viscosity from sparse velocity samples |
+| `examples/inverse_inlet.py` | Recover an inlet velocity profile from sparse downstream samples |
 | `examples/inverse_design.py` | Reshape an obstacle for minimum drag |
 | `examples/learned_collision.py` | Train a neural collision correction through the solver |
 | `examples/learned_closure.py` | Learned sub-grid closure on coarse turbulence vs Smagorinsky |
