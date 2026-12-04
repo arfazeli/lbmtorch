@@ -41,36 +41,69 @@ class BounceBack:
             raise TypeError("solid mask must be a boolean tensor")
         self.solid = solid
         self.velocity = velocity
+        self._cache: dict = {}
 
-    def _links(self, f_post: torch.Tensor, lattice: Lattice):
-        """Yield ``(q, hit, reflected)``; ``hit[x]`` is True when ``x + c_q`` is solid."""
-        solid = self.solid.to(f_post.device)
-        dims = tuple(range(solid.ndim))
-        if self.velocity is not None:
-            u_w = expand_force(self.velocity.to(f_post.device, f_post.dtype), solid.ndim)
-            u_w = u_w.expand(lattice.D, *solid.shape)
-            rho = f_post.sum(0)  # collision conserves mass, so this is the node density
-            c = lattice.c.to(f_post.dtype)
-        for q in range(lattice.Q):
-            shift = tuple(-s for s in lattice.shifts[q])
-            hit = torch.roll(solid, shifts=shift, dims=dims)
-            reflected = f_post[q]
-            if self.velocity is not None:
-                # wall velocity seen from the fluid node is the value at x + c_q
-                u_wall = torch.roll(u_w, shifts=shift, dims=tuple(d + 1 for d in dims))
-                cu = torch.einsum("d,d...->...", c[q], u_wall)
-                reflected = reflected - 2.0 * lattice.w[q] * rho * cu / lattice.cs2
-            yield q, hit, reflected
+    def _links(self, lattice: Lattice, device: torch.device):
+        """Flat indices of every boundary link, built once per device (the mask is fixed).
+
+        Returns ``(src, dst, fluid)``: ``src`` indexes ``f.flatten()`` at ``(q, x)`` with
+        ``x + c_q`` solid, ``dst`` the reflected slot ``(opp(q), x)``, and ``fluid`` marks
+        links whose ``x`` is a fluid node.
+        """
+        key = ("links", device)
+        if key not in self._cache:
+            solid = self.solid.to(device)
+            dims = tuple(range(solid.ndim))
+            hit = torch.stack(
+                [torch.roll(solid, tuple(-s for s in sh), dims) for sh in lattice.shifts]
+            )
+            q, x = hit.flatten(1).nonzero(as_tuple=True)
+            n = solid.numel()
+            opp = torch.tensor(lattice.opp_idx, device=device)
+            self._cache[key] = (q * n + x, opp[q] * n + x, ~solid.flatten()[x])
+        return self._cache[key]
+
+    def _wall_term(self, lattice: Lattice, ref: torch.Tensor) -> torch.Tensor | None:
+        r"""Return :math:`2 w_q \mathbf{c}_q\cdot\mathbf{u}_w(\mathbf{x}+\mathbf{c}_q)/c_s^2`.
+
+        Shape ``(Q, *spatial)``. Cached unless the wall velocity requires grad, so a learnable
+        lid stays differentiable; replace ``velocity`` rather than editing it in place.
+        """
+        if self.velocity is None:
+            return None
+        key = ("wall", ref.device, ref.dtype)
+        if key in self._cache:
+            return self._cache[key]
+        nd = self.solid.ndim
+        u_w = expand_force(self.velocity.to(ref.device, ref.dtype), nd)
+        u_w = u_w.expand(lattice.D, *self.solid.shape)
+        cu = torch.einsum("qd,d...->q...", lattice.c.to(ref.dtype), u_w)
+        dims = tuple(range(nd))
+        cu = torch.stack(
+            [torch.roll(cu[q], tuple(-s for s in sh), dims) for q, sh in enumerate(lattice.shifts)]
+        )
+        term = 2.0 * lattice.w_bcast(nd) * cu / lattice.cs2
+        if not term.requires_grad:
+            self._cache[key] = term
+        return term
+
+    def _reflected(self, f_post: torch.Tensor, lattice: Lattice, src: torch.Tensor):
+        """Return the reflected populations at the links ``src``."""
+        out = f_post.flatten()[src]
+        wall = self._wall_term(lattice, f_post)
+        if wall is None:
+            return out
+        rho = f_post.sum(0).flatten()  # collision conserves mass, so this is the node density
+        return out - wall.flatten()[src] * rho[src % rho.numel()]
 
     def __call__(
         self, f_post: torch.Tensor, f_stream: torch.Tensor, lattice: Lattice
     ) -> torch.Tensor:
         """Apply reflection. See class docstring."""
-        out = list(f_stream.unbind(0))
-        for q, hit, reflected in self._links(f_post, lattice):
-            qo = lattice.opp_idx[q]
-            out[qo] = torch.where(hit, reflected, out[qo])
-        return torch.stack(out)
+        src, dst, _ = self._links(lattice, f_post.device)
+        # Out-of-place scatter over the boundary links only; autograd-safe.
+        out = f_stream.flatten().index_put((dst,), self._reflected(f_post, lattice, src))
+        return out.view_as(f_stream)
 
     def force(self, f_post: torch.Tensor, lattice: Lattice) -> torch.Tensor:
         r"""Total hydrodynamic force on the solid by momentum exchange (Ladd, 1994).
@@ -84,11 +117,9 @@ class BounceBack:
         Pass the same post-collision populations that were streamed this step. Returns a
         ``(D,)`` tensor in lattice units, differentiable w.r.t. everything upstream.
         """
-        fluid = ~self.solid.to(f_post.device)
+        src, _, fluid = self._links(lattice, f_post.device)
+        src = src[fluid]  # solid -> solid links carry junk populations
+        exchanged = f_post.flatten()[src] + self._reflected(f_post, lattice, src)
+        q = src // f_post[0].numel()
         c = lattice.c.to(f_post.dtype)
-        total = torch.zeros(lattice.D, dtype=f_post.dtype, device=f_post.device)
-        for q, hit, reflected in self._links(f_post, lattice):
-            hit = hit & fluid  # solid -> solid links carry junk populations
-            exchanged = torch.where(hit, f_post[q] + reflected, torch.zeros_like(reflected)).sum()
-            total = total + c[q] * exchanged
-        return total
+        return (c[q] * exchanged[:, None]).sum(0)
