@@ -8,11 +8,18 @@ because viscosity smooths short wavelengths before they reach the sensors.
 Writes ``inverse_inlet.png``.
 """
 
+import logging
+
 import matplotlib.pyplot as plt
 import torch
 
 from lbmtorch import BGK, D2Q9, BounceBack, Simulation, ZouHePressureOutlet, ZouHeVelocityInlet
 from lbmtorch.inverse import observe, sine_basis, sparse_indices
+
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S"
+)
+log = logging.getLogger("inverse_inlet")
 
 nx, ny_fluid, steps, n_modes, umax = 32, 12, 200, 4, 0.1
 ny = ny_fluid + 2
@@ -42,6 +49,7 @@ def profile(coeffs, basis):
 
 torch.manual_seed(0)
 basis = sine_basis(ny_fluid, n_modes)
+log.info("synthetic data: true profile, %d sensors, 0.5%% noise", len(idx))
 with torch.no_grad():
     target = observe(forward(true), idx)
     target = target + 0.005 * target.abs().max() * torch.randn_like(target)
@@ -59,19 +67,28 @@ opt = torch.optim.LBFGS(
 )
 
 
+n_eval = 0
+
+
 def closure():
+    global n_eval
     opt.zero_grad()
     loss = ((observe(forward(profile(coeffs, basis)), idx) - target) ** 2).sum()
     loss = loss / (target**2).sum()
     loss.backward()
+    n_eval += 1
+    if n_eval % 10 == 1:
+        log.info("eval %3d  loss %.3e", n_eval, loss.item())
     return loss
 
 
+log.info("fit: %d sine modes with L-BFGS", n_modes)
 opt.step(closure)
 fit = profile(coeffs, basis).detach()
 err = ((fit - true).norm() / true.norm()).item()
 print(f"inlet profile relative L2 error {err:.2e} from {len(idx)} noisy samples")
 
+log.info("sensor Jacobian over 8 modes")
 wide = sine_basis(ny_fluid, 8)
 jac = torch.autograd.functional.jacobian(
     lambda c: observe(forward(profile(c, wide)), idx).flatten(),
@@ -95,4 +112,4 @@ b.set_ylabel("singular value / largest")
 b.set_title("What the sensors can see")
 fig.tight_layout()
 fig.savefig("inverse_inlet.png")
-print("wrote inverse_inlet.png")
+log.info("wrote inverse_inlet.png")

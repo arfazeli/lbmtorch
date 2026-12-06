@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import math
+import time
 from collections.abc import Sequence
 
 import torch
@@ -11,6 +14,9 @@ from lbmtorch.boundary.base import BoundaryCondition
 from lbmtorch.collision.base import CollisionOperator
 from lbmtorch.lattice import Lattice
 from lbmtorch.macroscopic import density, equilibrium, velocity
+
+log = logging.getLogger(__name__)
+LOG_INTERVAL_S = 5.0  # seconds between progress lines from :meth:`Simulation.run`
 
 
 def stream(f: torch.Tensor, lattice: Lattice) -> torch.Tensor:
@@ -102,17 +108,29 @@ class Simulation:
             populations at chunk boundaries and recomputes the chunk interior during the
             backward pass. Memory drops from :math:`O(n_{steps})` to
             :math:`O(n_{steps}/k + k)` at the cost of one extra forward pass.
+
+        Progress (step, %, steps/s, MLUPS, ETA) goes to the ``lbmtorch.simulation``
+        logger at INFO level, at most every :data:`LOG_INTERVAL_S` seconds, with a summary
+        when the run ends. Runs shorter than that stay silent, so short runs in a loop
+        do not flood the log. Enable it with ``logging.basicConfig(level=logging.INFO)``.
         """
+        progress = _Progress(self, n_steps) if log.isEnabledFor(logging.INFO) else None
         if checkpoint_every is None or not torch.is_grad_enabled():
-            for _ in range(n_steps):
+            for i in range(n_steps):
                 self.step()
-            return
-        done = 0
-        while done < n_steps:
-            n = min(checkpoint_every, n_steps - done)
-            self.f = checkpoint(self.advance, self.f, n, use_reentrant=False)
-            self.step_count += n
-            done += n
+                if progress:
+                    progress.update(i + 1)
+        else:
+            done = 0
+            while done < n_steps:
+                n = min(checkpoint_every, n_steps - done)
+                self.f = checkpoint(self.advance, self.f, n, use_reentrant=False)
+                self.step_count += n
+                done += n
+                if progress:
+                    progress.update(done)
+        if progress:
+            progress.finish()
 
     @property
     def density(self) -> torch.Tensor:
@@ -123,3 +141,65 @@ class Simulation:
     def velocity(self) -> torch.Tensor:
         """Current velocity field, ``(D, *shape)``, including the half-force shift."""
         return velocity(self.f, self.density, self.lattice, self.force)
+
+
+def _fmt_time(seconds: float) -> str:
+    m, s = divmod(round(seconds), 60)
+    return f"{m}m{s:02d}s" if m else f"{s}s"
+
+
+class _Progress:
+    """Throttled progress lines for one :meth:`Simulation.run` call."""
+
+    # On CUDA/MPS, steps only queue kernels, so wall-clock would time the queueing and a
+    # whole run could finish "instantly" and then block later. Syncing every SYNC_EVERY
+    # steps keeps the timings on real compute for the cost of one pipeline stall each.
+    SYNC_EVERY = 256
+
+    def __init__(self, sim: Simulation, n_steps: int):
+        self.sim, self.n = sim, n_steps
+        self.t0 = self.last = time.perf_counter()
+        self.logged = False
+        self.synced = 0
+
+    def _mlups(self, rate: float) -> float:
+        return rate * math.prod(self.sim.shape) / 1e6
+
+    def _sync(self) -> None:
+        if self.sim.device.type == "cuda":
+            torch.cuda.synchronize(self.sim.device)
+        elif self.sim.device.type == "mps":
+            torch.mps.synchronize()
+
+    def update(self, done: int) -> None:
+        if done - self.synced < self.SYNC_EVERY:
+            return
+        self._sync()
+        self.synced = done
+        now = time.perf_counter()
+        if now - self.last < LOG_INTERVAL_S:
+            return
+        self.last, self.logged = now, True
+        rate = done / (now - self.t0)  # run average: steadier ETA than the last interval
+        log.info(
+            "step %d/%d (%3.0f%%)  %.0f steps/s  %.1f MLUPS  eta %s",
+            done,
+            self.n,
+            100 * done / self.n,
+            rate,
+            self._mlups(rate),
+            _fmt_time((self.n - done) / rate),
+        )
+
+    def finish(self) -> None:
+        if not self.logged:
+            return
+        self._sync()
+        dt = time.perf_counter() - self.t0
+        log.info(
+            "run done: %d steps in %s  %.1f MLUPS (%s)",
+            self.n,
+            _fmt_time(dt),
+            self._mlups(self.n / dt),
+            self.sim.device.type,
+        )

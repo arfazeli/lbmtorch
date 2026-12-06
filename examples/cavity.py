@@ -1,10 +1,17 @@
 """Lid-driven cavity at Re = 100: streamlines and speed, compared with Ghia et al. (1982)."""
 
+import logging
+
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
 from lbmtorch import BGK, D2Q9, BounceBack, Simulation, tau_from_viscosity
+
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S"
+)
+log = logging.getLogger("cavity")
 
 device = (
     "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
@@ -22,6 +29,8 @@ sim = Simulation(
     [BounceBack(solid, wall_u)],
     device=device,
 )
+log.info("grid %dx%d  Re %.0f  tau %.4f  device %s", n + 2, n + 2, re, sim.collision.tau, device)
+log.info("solve: 60000 steps to steady state")
 with torch.no_grad():
     sim.run(60_000)
 
@@ -86,4 +95,4 @@ ax2.legend()
 ax2.grid(alpha=0.3)
 fig.tight_layout()
 fig.savefig("cavity.png")
-print("wrote cavity.png")
+log.info("wrote cavity.png")
