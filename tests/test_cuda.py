@@ -83,7 +83,7 @@ needs_triton = pytest.mark.skipif(importlib.util.find_spec("triton") is None, re
 
 
 @needs_triton
-@pytest.mark.parametrize("dtype,tol", [(torch.float64, 1e-10), (torch.float32, 1e-5)])
+@pytest.mark.parametrize("dtype,tol", [(torch.float64, 1e-12), (torch.float32, 1e-5)])
 @pytest.mark.parametrize("with_walls", [False, True])
 def test_fused_step_matches_simulation(dtype, tol, with_walls):
     from lbmtorch.fused import bgk_step
@@ -99,7 +99,6 @@ def test_fused_step_matches_simulation(dtype, tol, with_walls):
     got = bgk_step(sim.f, 0.7, 100, solid)
     fluid = torch.ones(nx, ny, dtype=torch.bool) if solid is None else ~solid
     fluid = fluid.cuda()
-    # omega is passed to Triton as a float32 scalar, so float64 agrees to ~1e-11, not 1e-16.
     assert (got[:, fluid] - ref[:, fluid]).abs().max() < tol
 
 

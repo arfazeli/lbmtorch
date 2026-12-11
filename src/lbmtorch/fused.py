@@ -47,8 +47,11 @@ if triton is not None:
         tl.store(out_ptr + target, post, mask=live)
 
     @triton.jit
-    def _bgk_step_kernel(f_ptr, out_ptr, solid_ptr, omega, nx, ny, BLOCK: tl.constexpr):
+    def _bgk_step_kernel(f_ptr, out_ptr, solid_ptr, omega_ptr, nx, ny, BLOCK: tl.constexpr):
         n = nx * ny
+        # omega comes from a one-element tensor of the population dtype: a Python float
+        # argument would be specialised to float32 and cap float64 runs near 1e-10.
+        omega = tl.load(omega_ptr)
         idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         inside = idx < n
         # Solid nodes neither collide nor push; their slots are never read by fluid nodes.
@@ -143,8 +146,9 @@ def bgk_step(
     walls = solid.to(device=f.device, dtype=torch.uint8).contiguous()
     a = f.detach().contiguous().clone()
     b = a.clone()  # solid-node slots are never written; clone keeps them finite
+    omega = torch.tensor([1.0 / tau], dtype=f.dtype, device=f.device)
     grid = (triton.cdiv(nx * ny, BLOCK),)
     for _ in range(n_steps):
-        _bgk_step_kernel[grid](a, b, walls, 1.0 / tau, nx, ny, BLOCK=BLOCK)
+        _bgk_step_kernel[grid](a, b, walls, omega, nx, ny, BLOCK=BLOCK)
         a, b = b, a
     return a
